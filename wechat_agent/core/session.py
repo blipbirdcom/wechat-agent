@@ -1725,7 +1725,10 @@ class SessionRuntime:
                 gs = self._group_settings(scope.scope_id)
                 now_rt = time.time()
                 now_mono = time.monotonic()
-                urls = extract_urls(normalized_event_text)
+                if parsed.msg_type == "card":
+                    urls = [parsed.card.url] if parsed.card else []
+                else:
+                    urls = extract_urls(normalized_event_text)
                 if bool(gs.get("auto_url_summary")) and urls:
                     auto_url = urls[0]
 
@@ -2139,7 +2142,8 @@ class SessionRuntime:
 
             if auto_url is not None:
                 return self.link_jobs.start(
-                    scope, event, task_id, auto_url, clean_text, build_auto_url_reply, explicit=effective_mentioned,
+                    scope, event, task_id, auto_url, clean_text, build_auto_url_reply,
+                    explicit=effective_mentioned, card=parsed.card,
                 )
 
             # In-chat sticker upload capture in DM when admin armed `/存表情 <tag>`
