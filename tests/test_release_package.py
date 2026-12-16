@@ -1,4 +1,4 @@
-"""Signed desktop releases. Exercise the platform's real OpenSSH verifier."""
+"""Signed desktop releases. Exercise the platform's real detached signature verifier."""
 import json
 from pathlib import Path
 import shutil
@@ -8,12 +8,12 @@ import pytest
 
 
 def keys(tmp_path, name="maintainer"):
-    if not shutil.which("ssh-keygen"):
-        pytest.skip("OpenSSH not installed")
+    if not shutil.which("openssl"):
+        pytest.skip("OpenSSL not installed on signing host")
     key = tmp_path / name
-    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", str(key)], check=True)
-    trusted = tmp_path / (name + ".allowed")
-    trusted.write_text("wechat-agent " + key.with_suffix(".pub").read_text())
+    trusted = tmp_path / (name + ".pub")
+    subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(key)], check=True)
+    subprocess.run(["openssl", "pkey", "-in", str(key), "-pubout", "-out", str(trusted)], check=True)
     return key, trusted
 
 
@@ -120,3 +120,17 @@ def test_actual_project_release_pack_matches_runtime(tmp_path):
     raw = rp.pack(src, key, previous="0"*16, serial=1)
     slot = rp.stage(raw, tmp_path / "slots", allowed, target=build_id(src), previous="0"*16, after=0)
     assert build_id(slot) == build_id(src)
+
+
+def test_authorized_rollback_uses_fresh_signature_over_old_source(tmp_path, package):
+    from adapters.windows_wechat import release_package as rp
+    from adapters.windows_wechat.delivery import build_id
+    src, raw, key, allowed = package
+    expected = build_id(src)
+    slot = rp.stage(raw, tmp_path / "slots", allowed, target=expected, previous="a"*16, after=1)
+    rollback = rp.pack(src, key, previous="b"*16, serial=4)
+    assert slot == rp.stage(rollback, tmp_path / "slots", allowed,
+                            target=expected, previous="b"*16, after=3)
+    assert rp.verify(slot, allowed, expected)["serial"] == 4
+    with pytest.raises(rp.InvalidRelease):
+        rp.stage(raw, tmp_path / "slots", allowed, target=expected, previous="a"*16, after=1)
