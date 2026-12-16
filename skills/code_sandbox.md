@@ -8,6 +8,8 @@ tools: [run_code]
 
 1. 需要验证代码、精确计算、做概率/抽卡模拟、绘制图表或处理图片时，调用 `run_code` 在隔离容器内实际运行，绝不口算或编造运行结果。
 2. 优先使用 Python 模式（持久 IPython 环境，已内置 numpy / pandas / matplotlib / seaborn / Pillow / opencv 与 Noto CJK 中文字体）；画图时直接调用 plt.show()，生成的图片会自动附带发回聊天。
+   - 含中文标题、对白和分格说明的绘图，工具会按需检测中文字体。Matplotlib 使用覆盖中文的字体和 `axes.unicode_minus=False`。若同时使用 Pillow 和 Matplotlib，两者都要能渲染中文。
+   - 逐字绘制时从 `os.environ["WECHAT_CJK_FONT_PATH"]`（或 `CJK_FONT_PATH`）读取路径，用 `ImageFont.truetype(font_path, size)` 显式加载字体。中英文混排用同一套覆盖中文字形的字体。严禁使用仅含拉丁字符的默认字体画中文。OpenCV 图片上的中文用 Pillow 叠加。中文字体缺失时说明原因，不发送方块字图片或宣称绘制成功。
 3. 需要处理本群已发过的图片时，传入该图片的媒体编号，代码内直接读取 /workspace/input 对应文件，处理完保存为图片并填入输出文件列表即可自动发回。
 4. 当用户想要直接拿文件（例如可玩的 HTML 小游戏、CSV/Excel 表格、脚本、Markdown/PDF 文档、ZIP 压缩包等）时，调用 `run_code` 把文件写入 /workspace/文件名 并在输出文件列表中填入该文件名（支持 .html/.txt/.md/.csv/.json/.py/.pdf/.xlsx/.zip 等安全后缀），系统会自动作为微信文件附件发到聊天中，无需在气泡里刷屏贴长代码。
 5. 沙箱禁止访问内网地址，仅用于正常计算、制图、生成安全文件与脚本验证；拿到执行输出后，用简洁自然的口吻汇报核心结果或报错原因，不刷屏贴超长日志。

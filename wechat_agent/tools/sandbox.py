@@ -28,6 +28,10 @@ import httpx
 
 from wechat_agent.core.preprocess import resolve_safe_media_path
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
+from wechat_agent.tools.sandbox_cjk import (
+    CJK_FONT_CANDIDATES, _code_needs_cjk_font_setup, _PY_IMAGE_CODE_RE, _reports_missing_cjk_font,
+    drawing_backends, inject,
+)
 from wechat_agent.types import OutboundItem, ToolResult
 
 MAX_OUTPUT_CHARS = 3500
@@ -47,11 +51,24 @@ ALLOWED_FILE_EXTS = frozenset({
     ".pdf", ".docx", ".xlsx", ".pptx", ".zip", ".tar", ".gz",
 })
 
-# Python code that clearly expects an inline image artifact (plt.show()/savefig/PIL/cv2/turtle).
-_PY_IMAGE_CODE_RE = re.compile(
-    r"(?:matplotlib|pyplot|\bplt\s*\.|savefig\s*\(|\bPIL\b|Pillow|ImageDraw|Image\.open|"
-    r"imshow\s*\(|cv2\s*\.(?:imwrite|imshow)|turtle\b)"
-)
+def _inject_cjk_font_bootstrap(code: str) -> str:
+    return inject(code, CJK_FONT_CANDIDATES)
+
+
+def _cjk_font_missing_result(language: str = "python") -> ToolResult:
+    msg = (
+        "沙箱环境中未找到可用的中文字体，或中文字体初始化失败（Noto CJK / 文泉驿等），"
+        "无法正确绘制含中文的图片。本次未生成或发送任何图片，请先在沙箱中安装可用中文字体后重试。"
+    )
+    return ToolResult(
+        ok=False,
+        data={"language": language, "success": False, "degraded": True, "font_missing": True,
+              "missing_cjk_font": True, "image_count": 0, "file_count": 0},
+        display_text=msg,
+        llm_summary=msg,
+        error="cjk_font_missing",
+        outbound_media=(),
+    )
 
 # Bound the whole sandbox call (exec + artifact downloads) inside the turn budget.
 SANDBOX_LOOP_HEADROOM_S = 1.5
@@ -147,6 +164,8 @@ class _ScopeSandboxPool:
         self._lock = threading.Lock()
         # scope_id -> (sandbox_id, expires_at_monotonic)
         self._entries: dict[str, tuple[str, float]] = {}
+        # A failed setup for one renderer must not hide a working one.
+        self._cjk_states: dict[str, dict[tuple[str, ...], str]] = {}
 
     def get(self, scope_id: str) -> str | None:
         now = time.monotonic()
@@ -157,6 +176,7 @@ class _ScopeSandboxPool:
             sbx_id, exp = entry
             if now >= exp:
                 self._entries.pop(scope_id, None)
+                self._cjk_states.pop(scope_id, None)
                 return None
             return sbx_id
 
@@ -165,11 +185,24 @@ class _ScopeSandboxPool:
         exp = time.monotonic() + max(30, ttl_s - 30)
         with self._lock:
             self._entries[scope_id] = (sandbox_id, exp)
+            self._cjk_states.pop(scope_id, None)
 
     def clear(self, scope_id: str) -> str | None:
         with self._lock:
             entry = self._entries.pop(scope_id, None)
+            self._cjk_states.pop(scope_id, None)
             return entry[0] if entry else None
+
+    def get_cjk_state(self, scope_id, sandbox_id, backends):
+        with self._lock:
+            if self._entries.get(scope_id, (None,))[0] == sandbox_id:
+                return self._cjk_states.get(scope_id, {}).get(backends)
+            return None
+
+    def set_cjk_state(self, scope_id, sandbox_id, backends, state):
+        with self._lock:
+            if self._entries.get(scope_id, (None,))[0] == sandbox_id:
+                self._cjk_states.setdefault(scope_id, {})[backends] = state
 
 
 _SANDBOX_POOL = _ScopeSandboxPool()
@@ -595,6 +628,19 @@ def _h_run_code(
     profile = cfg.sandbox_profile
     ttl_s = max(60, int(cfg.sandbox_ttl_s))
     scope_id = ctx.scope.scope_id
+    cjk_drawing = language == "python" and _code_needs_cjk_font_setup(code)
+    backends = drawing_backends(code) if cjk_drawing else ()
+
+    def _code_for_sandbox(sid: str) -> tuple[str, bool, bool]:
+        """Return (code_to_exec, injected, cached_missing) for this sandbox."""
+        if not cjk_drawing:
+            return code, False, False
+        state = _SANDBOX_POOL.get_cjk_state(scope_id, sid, backends)
+        if state == "missing":
+            return code, False, True
+        if state == "ready":
+            return code, False, False
+        return _inject_cjk_font_bootstrap(code), True, False
 
     call_start = _now()
     turn_deadline = float(getattr(ctx, "deadline_monotonic", 0.0) or 0.0)
@@ -704,6 +750,10 @@ def _h_run_code(
             )
             _SANDBOX_POOL.set(scope_id, sandbox_id, ttl_s)
 
+        exec_code, cjk_injected, cjk_cached_missing = _code_for_sandbox(sandbox_id)
+        if cjk_cached_missing:
+            return _cjk_font_missing_result(language)
+
         uploaded_ws_path = ""
         if local_input_path is not None:
             try:
@@ -729,6 +779,7 @@ def _h_run_code(
                         timeout_s=min(30.0, max(0.1, _deadline_left(overall_deadline))),
                     )
                     _SANDBOX_POOL.set(scope_id, sandbox_id, ttl_s)
+                    exec_code, cjk_injected, _ = _code_for_sandbox(sandbox_id)
                     uploaded_ws_path = _upload_input_media(
                         client,
                         base_url=base_url,
@@ -750,7 +801,7 @@ def _h_run_code(
             token=token,
             sandbox_id=sandbox_id,
             language=language,
-            code=code,
+            code=exec_code,
             timeout_s=exec_timeout_s,
             http_timeout_s=exec_http_timeout,
         )
@@ -768,6 +819,7 @@ def _h_run_code(
                 timeout_s=min(30.0, max(0.1, _deadline_left(overall_deadline))),
             )
             _SANDBOX_POOL.set(scope_id, sandbox_id, ttl_s)
+            exec_code, cjk_injected, _ = _code_for_sandbox(sandbox_id)
             if local_input_path is not None:
                 uploaded_ws_path = _upload_input_media(
                     client,
@@ -787,7 +839,7 @@ def _h_run_code(
                 token=token,
                 sandbox_id=sandbox_id,
                 language=language,
-                code=code,
+                code=exec_code,
                 timeout_s=exec_timeout_s,
                 http_timeout_s=exec_http_timeout,
             )
@@ -798,6 +850,11 @@ def _h_run_code(
         success = bool(payload.get("success", False))
         raw_output = str(payload.get("output") or "")
         raw_error = str(payload.get("error") or "")
+        if cjk_drawing and _reports_missing_cjk_font(raw_output, raw_error, injected=cjk_injected):
+            _SANDBOX_POOL.set_cjk_state(scope_id, sandbox_id, backends, "missing")
+            return _cjk_font_missing_result(language)
+        if cjk_injected and success:
+            _SANDBOX_POOL.set_cjk_state(scope_id, sandbox_id, backends, "ready")
         exit_code = payload.get("exit_code")
         exec_ms = payload.get("execution_time_ms")
 
