@@ -23,7 +23,7 @@ from wechat_agent.memory.context import ContextSection
 from wechat_agent.memory.service import ScopedMemory
 from wechat_agent.providers.base import LLMProvider
 from wechat_agent.storage.db import Database
-from wechat_agent.types import Actor, Scope, ScopeType, ToolResult
+from wechat_agent.types import Actor, OutboundItem, Scope, ScopeType, ToolResult
 
 CommandLifecycle = Literal["side_channel", "agent_turn"]
 
@@ -45,6 +45,10 @@ class ToolContext:
     # Optional SessionRuntime injection for admin control-plane handlers that must reuse
     # the canonical runtime diagnosis/status paths instead of duplicating them.
     runtime: Any | None = None
+    # LLM tool-call id (for precise per-command history reconciliation).
+    tool_call_id: str = ""
+    # When the runtime owns delivery, reserve media only in the enqueue transaction.
+    pending_media: tuple[OutboundItem, ...] | None = None
 
 
 ToolHandler = Callable[[ToolContext, dict[str, Any]], ToolResult]

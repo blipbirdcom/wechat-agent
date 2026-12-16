@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
 from wechat_agent.storage.db import Database
-from wechat_agent.types import OutboundItem, ToolResult
+from wechat_agent.types import OutboundItem, StickerRef, ToolResult
 
 _IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 _IMG_MIME = {
@@ -374,25 +374,49 @@ def pick_sticker_semantic(
     return (selection.pack, selection.path) if selection is not None else None
 
 
+def record_sticker_usage_in_tx(
+    conn: Any,
+    sticker_id: str,
+    scope_id: str,
+    now: float,
+) -> tuple[int, float]:
+    """Reserve usage inside an existing transaction and return the previous snapshot."""
+    prev = conn.execute(
+        "SELECT usage_count, last_used_at FROM sticker_usage WHERE sticker_id = ? AND scope_id = ?",
+        (sticker_id, scope_id),
+    ).fetchone()
+    previous = (int(prev["usage_count"]), float(prev["last_used_at"])) if prev else (0, 0.0)
+    conn.execute(
+        """
+        INSERT INTO sticker_usage (sticker_id, scope_id, usage_count, last_used_at)
+        VALUES (?, ?, 1, ?)
+        ON CONFLICT(sticker_id, scope_id) DO UPDATE SET
+            usage_count = sticker_usage.usage_count + 1,
+            last_used_at = excluded.last_used_at
+        """,
+        (sticker_id, scope_id, float(now)),
+    )
+    return previous
+
+
 def record_sticker_usage(
     db: Database,
     sticker_id: str,
     scope_id: str,
     now: float | None = None,
-) -> None:
-    """Atomically bump this scope's usage counter; never touches other scopes."""
-    now = time.time() if now is None else float(now)
+) -> tuple[int, float]:
+    """Reserve this scope's usage slot and return the previous (count, last_used_at)."""
     with db.transaction() as conn:
-        conn.execute(
-            """
-            INSERT INTO sticker_usage (sticker_id, scope_id, usage_count, last_used_at)
-            VALUES (?, ?, 1, ?)
-            ON CONFLICT(sticker_id, scope_id) DO UPDATE SET
-                usage_count = sticker_usage.usage_count + 1,
-                last_used_at = excluded.last_used_at
-            """,
-            (sticker_id, scope_id, now),
-        )
+        return record_sticker_usage_in_tx(conn, sticker_id, scope_id, time.time() if now is None else float(now))
+
+
+def sticker_item(selection, scope_id, event_id, *, call_id="", tag="", reserve=True):
+    return OutboundItem(
+        kind="image",
+        media_url=f"/wechat/agent/stickers/{selection.pack}/{selection.path.name}",
+        media_file=f"{selection.pack}_{selection.path.name}",
+        sticker=StickerRef(selection.sticker_id, scope_id, event_id, call_id, tag) if reserve else None,
+    )
 
 
 def sanitize_tag(tag: str) -> str:
@@ -556,12 +580,15 @@ def _h_send_sticker(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                 )
             else:
                 had_match = True
+    if selection and any(item.sticker and item.sticker.sticker_id == selection.sticker_id
+                         for item in ctx.pending_media or ()):
+        selection, had_match = None, True
     if selection is None:
         if had_match:
             return ToolResult(
                 ok=False,
-                display_text="这张表情包刚发过，换个情绪或等一会儿再发吧。",
-                llm_summary="该表情在 30 分钟内已经发过，请改发文字或换一个标签。",
+                display_text="这张表情包正在发送或刚使用过，换个情绪或等一会儿再发吧。",
+                llm_summary="该表情正在发送或刚使用过，请改发文字或换一个标签。",
                 error="sticker_recently_sent",
             )
         avail_note = f"；可用标签：{', '.join(avail)}" if avail else "（当前表情库为空）"
@@ -571,12 +598,10 @@ def _h_send_sticker(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             llm_summary=f"未找到标签「{tag}」对应的表情包{avail_note}",
             error="sticker_not_found",
         )
-    record_sticker_usage(ctx.db, selection.sticker_id, scope_id, now=now)
-    item = OutboundItem(
-        kind="image",
-        media_url=f"/wechat/agent/stickers/{selection.pack}/{selection.path.name}",
-        media_file=f"{selection.pack}_{selection.path.name}",
-    )
+    if ctx.pending_media is None:
+        record_sticker_usage(ctx.db, selection.sticker_id, scope_id, now=now)
+    item = sticker_item(selection, scope_id, ctx.event_id, call_id=ctx.tool_call_id, tag=tag,
+                        reserve=ctx.pending_media is not None)
     return ToolResult(
         ok=True,
         data={
@@ -587,7 +612,10 @@ def _h_send_sticker(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             "tags": list(selection.emotion_tags),
         },
         display_text="",
-        llm_summary=f"已附带发送「{tag}」表情包（{selection.pack}/{selection.path.name}）",
+        llm_summary=(
+            f"「{tag}」表情包已选好，发送尚未确认。"
+            "未确认前不得宣称已发出或对方已收到。"
+        ),
         outbound_media=(item,),
     )
 
@@ -667,7 +695,7 @@ def register_sticker_tools(registry: ToolRegistry) -> None:
             help_group="表情包",
             help_usage="/发表情 <标签>",
             help_desc="发送指定标签的表情包",
-            description="在回复中附带发送当前人设的表情包（不传 tag 或未命中时会返回可用标签列表）。",
+            description="在回复中附带发送当前人设的表情包（异步送达；确认前不得宣称发送完成或已经发出）。",
             parameters_schema={
                 "type": "object",
                 "properties": {"tag": {"type": "string", "description": "可选：表情包标签，如 开心、害羞、惊讶；留空返回可用标签"}},

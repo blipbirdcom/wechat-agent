@@ -34,6 +34,7 @@ from wechat_agent.config import AgentConfig
 from wechat_agent.core.link_jobs import LinkJobs
 from wechat_agent.core.outcome import ProcessOutcome
 from wechat_agent.core.delivery import DeliveryQueue
+from wechat_agent.core import sticker_delivery
 from wechat_agent.observability import events
 from wechat_agent.core.hooks import CommandCommitted, Completion, SessionHooks, TurnCommitted, observe
 from wechat_agent.rsi.feedback import Feedback, FeedbackRecorder, FeedbackTracker
@@ -100,8 +101,8 @@ from wechat_agent.storage.db import Database
 from wechat_agent.tools.stickers import (
     STICKER_ANTI_REPEAT_WINDOW_S,
     consume_pending_sticker_upload,
-    record_sticker_usage,
     resolve_sticker_selection,
+    sticker_item as make_sticker_item,
 )
 from wechat_agent.tools.web import (
     build_auto_url_reply,
@@ -282,7 +283,7 @@ def pack_outbound_items(
         img_run.clear()
 
     for item in items:
-        if item.kind == "image" and item.media_url:
+        if item.kind == "image" and item.media_url and not item.sticker:
             img_run.append(item)
         else:
             _flush_imgs()
@@ -967,7 +968,11 @@ class SessionRuntime:
         items: Sequence[OutboundItem],
     ) -> list[str]:
         staged: Sequence[OutboundItem] = items
-        if conversation_id.endswith("@chatroom") and self.config.link_merge_forward:
+        if (
+            conversation_id.endswith("@chatroom")
+            and self.config.link_merge_forward
+            and not any(it.sticker for it in items)
+        ):
             staged = bundle_group_multi_media(
                 items,
                 enabled=True,
@@ -1004,6 +1009,8 @@ class SessionRuntime:
                     "VALUES(?,?,?,COALESCE((SELECT persona FROM scopes WHERE conversation_id=?),''))",
                     (cid, self.sender_account, self.sender_nickname, conversation_id),
                 )
+            if item.sticker:
+                sticker_delivery.reserve(conn, cid, item.sticker, now)
             ids.append(cid)
         return ids
 
@@ -2330,6 +2337,7 @@ class SessionRuntime:
                         event_id=event.event_id,
                         raw_args=raw_args,
                         runtime=self,
+                        pending_media=(),
                     )
                     res = spec.handler(ctx, parsed_args)
                     cmd_exec_ok = bool(res.ok)
@@ -2562,17 +2570,13 @@ class SessionRuntime:
                                     output_tokens=planner_decision.output_tokens,
                                 )
 
-                        sticker_item = OutboundItem(
-                            kind="image",
-                            media_url=f"/wechat/agent/stickers/{sticker_selection.pack}/{sticker_selection.path.name}",
-                            media_file=f"{sticker_selection.pack}_{sticker_selection.path.name}",
-                        )
                         sticker_summary = (
                             sticker_selection.caption
                             or "、".join(sticker_selection.emotion_tags)
                             or sticker_selection.path.stem
                         )
                         with self.db.transaction() as conn:
+                            sticker_item = make_sticker_item(sticker_selection, scope.scope_id, event.event_id)
                             out_ids = self._enqueue_outbound_in_tx(
                                 conn,
                                 conversation_id=scope.conversation_id,
@@ -2588,9 +2592,6 @@ class SessionRuntime:
                                 outbound_items=(sticker_item,),
                                 account_id=event.account_id,
                                 media_summary=sticker_summary,
-                            )
-                            record_sticker_usage(
-                                self.db, sticker_selection.sticker_id, scope.scope_id
                             )
                             now_d = time.time()
                             conn.execute(
@@ -2905,6 +2906,8 @@ class SessionRuntime:
                         outbound_items = tuple(
                             OutboundItem(kind="text", text=bubble) for bubble in bubbles
                         )
+
+                loop_res, outbound_items = sticker_delivery.pending_reply(loop_res, outbound_items)
 
                 # Single atomic transaction: persist turn + enqueue outbound + mark leader & followers done
                 with self.db.transaction() as conn:

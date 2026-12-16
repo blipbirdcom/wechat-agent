@@ -7,6 +7,7 @@ import uuid
 from typing import Any
 
 from wechat_agent.core.forward_media import bind_receipt
+from wechat_agent.core import sticker_delivery
 from wechat_agent.observability.events import delivered
 from wechat_agent.core.preprocess import resolve_safe_media_path
 from wechat_agent.core.adapter_status import claims_paused
@@ -73,6 +74,7 @@ def _recover(conn, now, peers, db, telemetry):
             reason = "retry_limit" if status == "failed" else "expired_before_submit"
         conn.execute("UPDATE outbound_commands SET status=?,lease_until=0,last_error=?,updated_at=? "
                      "WHERE command_id=?", (status, reason, now, row["command_id"]))
+        sticker_delivery.reconcile(conn, row, status, now)
         delivered(db, telemetry, row, "expire", status=status, reason=reason, attempt=row["attempt_id"])
         if status == "pending":
             reclaimed += 1
@@ -173,6 +175,7 @@ class DeliveryQueue:
                     status = _failure_status(row, error, now)
             conn.execute("UPDATE outbound_commands SET status=?,lease_until=0,last_error=?,updated_at=? "
                          "WHERE command_id=?", (status, error[:500], now, command_id))
+            notice_queued = sticker_delivery.reconcile(conn, row, status, now)
             late = ok and (row["status"] != "inflight" or (attempt_id and attempt_id != row["attempt_id"]))
             delivered(self.db, self.telemetry, row, "receipt", attempt=attempt_id or row["attempt_id"],
                       status=status, reason="late_ack" if late else error,
@@ -181,7 +184,7 @@ class DeliveryQueue:
             self.speech.cleanup(row["media_file"])
         if ok and row["kind"] in ("video", "forward_bundle"):
             self._cleanup_video(row)
-        return True, status == "pending"
+        return True, status == "pending" or notice_queued
 
     def _cleanup_video(self, row):
         items = [{"kind": "video", "mediaUrl": row["media_url"]}]

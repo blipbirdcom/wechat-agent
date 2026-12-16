@@ -385,6 +385,17 @@ CREATE TABLE IF NOT EXISTS sticker_usage (
     PRIMARY KEY (sticker_id, scope_id)
 );
 
+CREATE TABLE IF NOT EXISTS sticker_deliveries (
+    command_id       TEXT PRIMARY KEY REFERENCES outbound_commands(command_id) ON DELETE CASCADE,
+    scope_id         TEXT NOT NULL,
+    event_id         TEXT NOT NULL,
+    sticker_id       TEXT NOT NULL,
+    call_id          TEXT NOT NULL,
+    tag              TEXT NOT NULL,
+    previous_used_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sticker_delivery_event ON sticker_deliveries(scope_id,event_id);
+
 CREATE TABLE IF NOT EXISTS episode_summaries (
     id                      INTEGER PRIMARY KEY AUTOINCREMENT,
     scope_id                TEXT NOT NULL,
