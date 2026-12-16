@@ -2232,15 +2232,8 @@ class SessionRuntime:
             if auto_url is not None:
                 url_key = canonicalize_social_url(auto_url) or auto_url
                 if self._claim_scope_url_or_dedup(scope.scope_id, url_key):
-                    with self.db.transaction() as conn:
-                        conn.execute(
-                            "UPDATE inbox_tasks SET status = 'done', error = 'auto_url_duplicate_skipped', updated_at = ? WHERE task_id = ?",
-                            (time.time(), task_id),
-                        )
-                    return ProcessOutcome(
-                        accepted=True,
-                        ambient_only=True,
-                        reason="auto_url_duplicate_skipped",
+                    return self.link_jobs.duplicate(
+                        scope, event, task_id, url_key, explicit=effective_mentioned,
                     )
 
             # Rate-limit check BEFORE expensive command or LLM execution.
@@ -2269,7 +2262,9 @@ class SessionRuntime:
                     return ProcessOutcome(accepted=True, rate_limited=True, reason=rl_reason)
 
             if auto_url is not None:
-                return self.link_jobs.start(scope, event, task_id, auto_url, clean_text, build_auto_url_reply)
+                return self.link_jobs.start(
+                    scope, event, task_id, auto_url, clean_text, build_auto_url_reply, explicit=effective_mentioned,
+                )
 
             # In-chat sticker upload capture in DM when admin armed `/存表情 <tag>`
             if scope.scope_type == "dm" and actor.is_admin and event.media:
